@@ -44,3 +44,25 @@ export function minQty(prev: BidValue | null, f: number) {
 
 // Total de dados en juego
 export const totalDice = (g: GameState) => g.players.reduce((s, p) => s + p.count, 0);
+
+// Cantidad de jugadores vivos
+export const alivePlayers = (g: GameState) => g.players.filter((p) => p.count > 0);
+
+// dados de toda la mesa que cuentan para la pinta f
+export const countAll = (g: GameState, f: number) => g.players.reduce((s, p) => s + p.dice.filter((d) => matches(d, f)).length, 0);
+
+// dados del jugador i que cuentan para la pinta f
+export const ownCount = (g: GameState, i: number, f: number) => g.players[i].dice.filter((d) => matches(d, f)).length;
+
+// Devuelve el índice del siguiente jugador con dados, empezando desde i+1
+export function nextAlive(g: GameState, i: number) {
+	const n = g.players.length;
+	for (let j = 1; j < n; j++) {
+		const next = (i + j) % n;
+		if (g.players[next].count > 0) return next;
+	}
+	return i;
+}
+
+// ¿La apuesta (q, f) es válida después de la apuesta anterior prev?
+export const isValidBid = (g: GameState, prev: BidValue | null, q: number, f: number) => Number.isInteger(q) && q >= minQty(prev, f) && q <= totalDice(g);
