@@ -1,27 +1,18 @@
 /* =========================================================
    Dudo Solitario — Dudo / Cacho / Liar's Dice contra bots
+   Este archivo: estado de la partida, pantalla y eventos.
    ========================================================= */
 
-const MAX_DICE: number = 5;
-const BOT_DELAY: number = 1100;
-const BOT_NAMES: string[] = ["Pancho", "Rosa", "Toño", "Maite", "Lucho", "Carmen", "Nacho", "Vale"];
-const FACE_NAMES: { [key: number]: [string, string] } = {
-	1: ["as", "ases"],
-	2: ["tonto", "tontos"],
-	3: ["tren", "trenes"],
-	4: ["cuadra", "cuadras"],
-	5: ["quina", "quinas"],
-	6: ["sexto", "sextos"],
-};
-// Posiciones de los puntos en una grilla 3x3 (0..8)
-const PIPS: { [key: number]: number[] } = { 1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8] };
+import type { GameState, Player } from "./types.js";
+import type { BidValue } from "./rules.js";
+import { MAX_DICE, FACE_NAMES, rollDie, matches, faceName, bidText, minQty } from "./rules.js";
+import { DIFFICULTY, isDifficulty, binomEQ, binomGE } from "./ai.js";
+import { rand, shuffle } from "./utils.js";
 
-// Parámetros de la IA por dificultad
-const DIFFICULTY: { [key: string]: { noise: number; bluff: number; dudoAt: number; calzoAt: number; target: [number, number]; readBids: boolean } } = {
-	easy: { noise: 0.2, bluff: 0.25, dudoAt: 0.42, calzoAt: 0.3, target: [0.4, 0.75], readBids: false },
-	normal: { noise: 0.08, bluff: 0.15, dudoAt: 0.33, calzoAt: 0.38, target: [0.5, 0.7], readBids: false },
-	hard: { noise: 0.03, bluff: 0.1, dudoAt: 0.3, calzoAt: 0.4, target: [0.55, 0.7], readBids: true },
-};
+const BOT_DELAY = 1100;
+const BOT_NAMES = ["Pancho", "Rosa", "Toño", "Maite", "Lucho", "Carmen", "Nacho", "Vale"];
+// Posiciones de los puntos en una grilla 3x3 (0..8)
+const PIPS: Record<number, number[]> = { 1: [4], 2: [0, 8], 3: [0, 4, 8], 4: [0, 2, 6, 8], 5: [0, 2, 4, 6, 8], 6: [0, 2, 3, 5, 6, 8] };
 
 const $ = <T extends HTMLElement>(s: string): T => {
 	const element = document.querySelector<T>(s);
@@ -41,26 +32,16 @@ function game(): GameState {
 
 /* ---------------- Utilidades ---------------- */
 
-const rand = (a: number, b: number) => a + Math.random() * (b - a);
-const rollDie = () => 1 + Math.floor(Math.random() * 6);
+// Escapa HTML para insertar texto de forma segura (los nombres los escribe el usuario)
 const esc = (s: string) => s.replace(/[&<>"']/g, (c: string) => (({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }) as Record<string, string>)[c]);
-const matches = (d: number, f: number) => d === f || (f !== 1 && d === 1); // los ases son comodines
-const faceName = (f: number, q: number) => FACE_NAMES[f][q === 1 ? 0 : 1];
-const bidText = (b: { q: number; f: number }) => `${b.q} ${faceName(b.f, b.q)}`;
 
-function shuffle(a: any[]) {
-	for (let i = a.length - 1; i > 0; i--) {
-		const j = Math.floor(Math.random() * (i + 1));
-		[a[i], a[j]] = [a[j], a[i]];
-	}
-	return a;
-}
+// Pendiente para el paso 2.3: estas funciones usan game(), por eso siguen aquí
+const totalDice = () => game().players.reduce((s, p) => s + p.count, 0); // total de dados en juego
+const alivePlayers = () => game().players.filter((p) => p.count > 0); // jugadores con dados
+const countAll = (f: number) => game().players.reduce((s, p) => s + p.dice.filter((d) => matches(d, f)).length, 0); // dados de toda la mesa que cuentan para la pinta f
+const ownCount = (i: number, f: number) => game().players[i].dice.filter((d) => matches(d, f)).length; // dados del jugador i que cuentan para la pinta f
 
-const totalDice = () => game().players.reduce((s: number, p: any) => s + p.count, 0);
-const alivePlayers = () => game().players.filter((p: any) => p.count > 0);
-const countAll = (f: number) => game().players.reduce((s: number, p: any) => s + p.dice.filter((d: number) => matches(d, f)).length, 0);
-const ownCount = (i: number, f: number) => game().players[i].dice.filter((d: number) => matches(d, f)).length;
-
+// Devuelve el índice del siguiente jugador con dados, empezando desde i+1
 function nextAlive(i: number) {
 	const g = game();
 	const n = g.players.length;
@@ -71,33 +52,11 @@ function nextAlive(i: number) {
 	return i;
 }
 
-/* ---------------- Reglas de apuesta ---------------- */
+// ¿La apuesta (q, f) es válida después de la apuesta anterior prev?
+// Pendiente para el paso 2.3: usa totalDice(), que depende de game()
+const isValidBid = (prev: BidValue | null, q: number, f: number) => Number.isInteger(q) && q >= minQty(prev, f) && q <= totalDice();
 
-// Cantidad mínima válida para apostar a la pinta f, dada la apuesta anterior
-function minQty(prev: { q: number; f: number } | null, f: number) {
-	if (!prev) return f === 1 ? Infinity : 1; // no se abre con ases
-	if (prev.f !== 1 && f !== 1) return f > prev.f ? prev.q : prev.q + 1;
-	if (prev.f !== 1 && f === 1) return Math.ceil(prev.q / 2);
-	if (prev.f === 1 && f === 1) return prev.q + 1;
-	return prev.q * 2 + 1; // de ases a otra pinta
-}
-
-const isValidBid = (prev: { q: number; f: number } | null, q: number, f: number) => Number.isInteger(q) && q >= minQty(prev, f) && q <= totalDice();
-
-/* ---------------- Probabilidades (IA) ---------------- */
-
-function choose(n: number, k: number) {
-	let r = 1;
-	for (let j = 1; j <= k; j++) r = (r * (n - k + j)) / j;
-	return r;
-}
-const binomEQ = (n: number, k: number, p: number) => (k < 0 || k > n ? 0 : choose(n, k) * p ** k * (1 - p) ** (n - k));
-function binomGE(n: number, k: number, p: number) {
-	if (k <= 0) return 1;
-	let s = 0;
-	for (let j = k; j <= n; j++) s += binomEQ(n, j, p);
-	return s;
-}
+/* ---------------- IA (pendiente para el paso 2.3: usa game()) ---------------- */
 
 // En difícil, la IA supone que quien apostó a una pinta probablemente la tiene
 function bidHint(i: number, f: number) {
@@ -107,6 +66,7 @@ function bidHint(i: number, f: number) {
 	return Math.min(1.5, others.size * 0.5);
 }
 
+// Probabilidad de que en TODA la mesa haya al menos q dados de la pinta f, según lo que ve el jugador i
 function probAtLeast(i: number, q: number, f: number) {
 	const g = game();
 	const unknown = totalDice() - g.players[i].count;
@@ -114,11 +74,14 @@ function probAtLeast(i: number, q: number, f: number) {
 	return binomGE(unknown, need, f === 1 ? 1 / 6 : 1 / 3);
 }
 
+// Probabilidad de que el jugador i tenga exactamente q dados de la pinta f
 function probExact(i: number, q: number, f: number) {
 	const g = game();
 	const unknown = totalDice() - g.players[i].count;
 	return binomEQ(unknown, q - ownCount(i, f), f === 1 ? 1 / 6 : 1 / 3);
 }
+
+// ---------------- IA del bot ----------------
 
 function botDecide(i: number) {
 	const g = game();
@@ -126,7 +89,7 @@ function botDecide(i: number) {
 	const me = g.players[i];
 	const total = totalDice();
 	const bid = g.bid;
-	const jitter = () => rand(-cfg.noise, cfg.noise);
+	const jitter = () => rand(-cfg.noise, cfg.noise); // ruido aleatorio
 
 	if (!bid) {
 		// Apertura: la pinta que más tengo, con la cantidad más alta que sigue siendo probable
@@ -173,38 +136,18 @@ function botDecide(i: number) {
 
 /* ---------------- Flujo del juego ---------------- */
 
-interface Player {
-	name: string;
-	human: boolean;
-	count: number;
-	dice: number[];
-	last: string;
-}
-
-interface GameState {
-	players: Player[];
-	diff: string;
-	round: number;
-	bid: { q: number; f: number; by: number } | null;
-	history: { q: number; f: number; by: number }[];
-	current: number;
-	phase: "bidding" | "reveal";
-	result: string | null;
-	reveal: { face: number; loser: number | null; winner: number | null } | null;
-	nextStarter: number;
-	over: "win" | "lose" | null;
-}
-
+// Inicia una nueva partida
 function newGame() {
 	clearTimeout(botTimer);
 	const name = $<HTMLInputElement>("#in-name").value.trim() || "Tú";
 	const nBots = Number($<HTMLSelectElement>("#in-bots").value);
 	const bots = shuffle(BOT_NAMES.slice()).slice(0, nBots);
 	const mk = (n: string, human: boolean): Player => ({ name: n, human, count: MAX_DICE, dice: [], last: "" });
+	const diffValue = $<HTMLSelectElement>("#in-diff").value;
 
 	G = {
 		players: [mk(name, true), ...bots.map((n) => mk(n, false))],
-		diff: $<HTMLSelectElement>("#in-diff").value,
+		diff: isDifficulty(diffValue) ? diffValue : "normal", // si el valor no es válido, usa "normal"
 		round: 0,
 		bid: null,
 		history: [],
@@ -221,8 +164,11 @@ function newGame() {
 	startRound(Math.floor(Math.random() * G.players.length));
 }
 
+// Inicia una nueva ronda, con el jugador starter como primer turno
 function startRound(starter: number) {
 	const g = game();
+
+	// Juego
 	g.round++;
 	g.bid = null;
 	g.history = [];
@@ -234,12 +180,15 @@ function startRound(starter: number) {
 		p.last = "";
 	}
 	g.current = g.players[starter].count > 0 ? starter : nextAlive(starter);
+
+	// Pantalla
 	log(`Ronda ${g.round} · ${totalDice()} dados en juego · empieza ${esc(g.players[g.current].name)}`, "round");
 	syncPicker();
 	render(true);
 	scheduleTurn();
 }
 
+// Programa el turno del jugador actual, si es un bot
 function scheduleTurn() {
 	const g = game();
 	clearTimeout(botTimer);
@@ -249,6 +198,7 @@ function scheduleTurn() {
 	}
 }
 
+// Turno de un bot: decide y ejecuta su acción
 function botTurn() {
 	if (!G || G.phase !== "bidding") return;
 	const i = G.current;
@@ -258,6 +208,7 @@ function botTurn() {
 	else callCalzo(i);
 }
 
+// Ejecuta la apuesta del jugador i, si es válida
 function placeBid(i: number, q: number, f: number) {
 	const g = game();
 	if (g.phase !== "bidding" || i !== g.current || !isValidBid(g.bid, q, f)) return;
@@ -272,6 +223,7 @@ function placeBid(i: number, q: number, f: number) {
 	scheduleTurn();
 }
 
+// Ejecuta la acción de dudo del jugador i, si es válida
 function callDudo(i: number) {
 	const g = game();
 	if (g.phase !== "bidding" || i !== g.current || !g.bid) return;
@@ -288,6 +240,7 @@ function callDudo(i: number) {
 	endRound(msg, loser, f, loser);
 }
 
+// Ejecuta la acción de calzo del jugador i, si es válida
 function callCalzo(i: number) {
 	const g = game();
 	if (g.phase !== "bidding" || i !== g.current || !g.bid) return;
@@ -313,6 +266,7 @@ function callCalzo(i: number) {
 	}
 }
 
+// Cambia la cantidad de dados del jugador i, y registra si queda eliminado
 function changeDice(i: number, delta: number) {
 	const g = game();
 	const p = g.players[i];
@@ -320,6 +274,7 @@ function changeDice(i: number, delta: number) {
 	if (p.count === 0) log(`${esc(p.name)} queda eliminado`, "out");
 }
 
+// Termina la ronda, mostrando el resultado y preparando la siguiente
 function endRound(msg: string, nextStarter: number, face: number, loser: number | null, winner: number | null = null) {
 	const g = game();
 	clearTimeout(botTimer);
@@ -335,12 +290,14 @@ function endRound(msg: string, nextStarter: number, face: number, loser: number 
 	render();
 }
 
+// Inicia la siguiente ronda, o muestra el resultado final si la partida terminó
 function nextRound() {
 	const g = game();
 	if (g.over) return showGameOver();
 	startRound(g.nextStarter);
 }
 
+// Muestra el diálogo de fin de partida, con el resultado y estadísticas
 function showGameOver() {
 	const g = game();
 	const won = g.over === "win";
@@ -352,6 +309,7 @@ function showGameOver() {
 
 /* ---------------- Interfaz ---------------- */
 
+// Devuelve el HTML de un dado con la pinta v (0 = oculto), y clase opcional cls
 function dieHTML(v: number, cls = "") {
 	if (!v) return `<div class="die hidden-die ${cls}">?</div>`;
 	let cells = "";
@@ -359,12 +317,14 @@ function dieHTML(v: number, cls = "") {
 	return `<div class="die face-${v} ${cls}">${cells}</div>`;
 }
 
+// Devuelve la clase CSS para un dado revelado, según si coincide con la pinta revelada
 function revealClass(d: number) {
 	const g = game();
 	if (!g.reveal) return "";
 	return matches(d, g.reveal.face) ? "match" : "dim";
 }
 
+// Agrega un mensaje al log, con HTML opcional y clase CSS opcional
 function log(html: string, cls = "") {
 	const li = document.createElement("li");
 	li.innerHTML = html;
@@ -384,6 +344,7 @@ function syncPicker() {
 	ui.q = Math.min(total, minQty(g.bid, ui.f));
 }
 
+// Renderiza toda la interfaz según el estado actual del juego
 function render(rolled = false) {
 	const g = game();
 	const reveal = g.phase === "reveal";
@@ -440,6 +401,7 @@ function render(rolled = false) {
 	renderControls(myTurn);
 }
 
+// Renderiza los controles del jugador humano, habilitados o deshabilitados según enabled
 function renderControls(enabled: boolean) {
 	const g = game();
 	const total = totalDice();
