@@ -3,10 +3,10 @@
    Este archivo: estado de la partida, pantalla y eventos.
    ========================================================= */
 
-import type { Action, ActionError, GameState, RoundEnd } from "./types.js";
-import { FACE_NAMES, matches, faceName, bidText, minQty, totalDice, alivePlayers, isValidBid, createGame, placeBid, startRound, callDudo, callCalzo } from "./rules.js";
-import { isDifficulty, botDecide } from "./ai.js";
-import { shuffle } from "./utils.js";
+import type { Action, ActionError, GameState, RoundEnd } from "../core/types.js";
+import { FACE_NAMES, matches, faceName, bidText, minQty, totalDice, alivePlayers, isValidBid, createGame, placeBid, startRound, callDudo, callCalzo } from "../core/rules.js";
+import { isDifficulty, botDecide } from "../core/ai.js";
+import { shuffle } from "../core/utils.js";
 
 // Índice del jugador que usa esta pantalla. En el modo solo siempre es 0 (newGame lo sienta primero);
 // en el modo online cada navegador tendrá el suyo.
