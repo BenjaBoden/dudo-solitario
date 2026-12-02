@@ -1,9 +1,10 @@
 // Reglas del Dudo.
 
-import type { ActionResult, Bid, GameState, RoundEnd } from "./types.js";
+import type { ActionResult, Bid, GameState, Player, RoundEnd } from "./types.js";
+import type { Difficulty } from "./ai.js"; // solo el tipo: `import type` se borra al compilar, así que rules no depende de ai en ejecución
 
 // Una apuesta sin importar quién la hizo: solo cantidad y pinta
-export type BidValue = Pick<Bid, "q" | "f">;
+type BidValue = Pick<Bid, "q" | "f">;
 
 export const MAX_DICE = 5;
 
@@ -18,7 +19,7 @@ export const FACE_NAMES: Record<number, [string, string]> = {
 };
 
 // Dado aleatorio 1..6
-export const rollDie = () => 1 + Math.floor(Math.random() * 6);
+const rollDie = () => 1 + Math.floor(Math.random() * 6);
 
 // ¿El dado d cuenta para la pinta f? Los ases son comodines (salvo cuando se apuesta a ases)
 export const matches = (d: number, f: number) => d === f || (f !== 1 && d === 1);
@@ -49,13 +50,13 @@ export const totalDice = (g: GameState) => g.players.reduce((s, p) => s + p.coun
 export const alivePlayers = (g: GameState) => g.players.filter((p) => p.count > 0);
 
 // dados de toda la mesa que cuentan para la pinta f
-export const countAll = (g: GameState, f: number) => g.players.reduce((s, p) => s + p.dice.filter((d) => matches(d, f)).length, 0);
+const countAll = (g: GameState, f: number) => g.players.reduce((s, p) => s + p.dice.filter((d) => matches(d, f)).length, 0);
 
 // dados del jugador i que cuentan para la pinta f
 export const ownCount = (g: GameState, i: number, f: number) => g.players[i].dice.filter((d) => matches(d, f)).length;
 
 // Devuelve el índice del siguiente jugador con dados, empezando desde i+1
-export function nextAlive(g: GameState, i: number) {
+function nextAlive(g: GameState, i: number) {
 	const n = g.players.length;
 	for (let j = 1; j < n; j++) {
 		const next = (i + j) % n;
@@ -64,8 +65,30 @@ export function nextAlive(g: GameState, i: number) {
 	return i;
 }
 
-// ¿La apuesta (q, f) es válida después de la apuesta anterior prev?
-export const isValidBid = (g: GameState, prev: BidValue | null, q: number, f: number) => Number.isInteger(q) && q >= minQty(prev, f) && q <= totalDice(g);
+// ¿La apuesta (q, f) es válida ahora, después de la apuesta actual de la partida?
+export const isValidBid = (g: GameState, q: number, f: number) => Number.isInteger(q) && q >= minQty(g.bid, f) && q <= totalDice(g);
+
+/* ---------------- Crear una partida ---------------- */
+
+// Quién se sienta en la mesa: nombre y si es humano. El resto de Player lo completan las reglas.
+export type Seat = Pick<Player, "name" | "human">;
+
+// Devuelve una partida nueva, sin rondas jugadas: todos con MAX_DICE dados.
+// Después hay que llamar a startRound para lanzar los dados.
+export function createGame(seats: Seat[], diff: Difficulty): GameState {
+	return {
+		players: seats.map((s) => ({ name: s.name, human: s.human, count: MAX_DICE, dice: [], last: null })),
+		diff,
+		round: 0,
+		bid: null,
+		history: [],
+		current: 0,
+		phase: "bidding",
+		reveal: null,
+		nextStarter: 0,
+		winner: null,
+	};
+}
 
 /* ---------------- Acciones ---------------- */
 // Cambian el estado de la partida y devuelven un ActionResult.
@@ -75,7 +98,7 @@ export const isValidBid = (g: GameState, prev: BidValue | null, q: number, f: nu
 export function placeBid(g: GameState, i: number, q: number, f: number): ActionResult {
 	if (g.phase !== "bidding") return { ok: false, error: "wrong-phase" };
 	if (i !== g.current) return { ok: false, error: "not-your-turn" };
-	if (!isValidBid(g, g.bid, q, f)) return { ok: false, error: "invalid-bid" };
+	if (!isValidBid(g, q, f)) return { ok: false, error: "invalid-bid" };
 
 	g.bid = { q, f, by: i };
 	g.history.push({ ...g.bid });
