@@ -1,7 +1,7 @@
 // IA de los bots. Nada de este archivo usa el DOM ni el estado global.
 
 import { ownCount, totalDice, MAX_DICE, minQty } from "./rules.js";
-import type { GameState } from "./types.js";
+import type { Action, GameState } from "./types.js";
 import { rand } from "./utils.js";
 
 // Forma que debe tener la configuración de cada dificultad
@@ -13,9 +13,6 @@ interface DifficultyConfig {
 	target: [number, number]; // rango de probabilidad buscado al abrir
 	readBids: boolean; // si supone que quien apuesta tiene esa pinta
 }
-
-// Tipo de acción que puede tomar un bot
-export type BotAction = { type: "bid"; q: number; f: number } | { type: "dudo" } | { type: "calzo" };
 
 // Parámetros de la IA por dificultad.
 // `satisfies` comprueba que cada entrada cumpla DifficultyConfig,
@@ -79,7 +76,7 @@ export function probExact(g: GameState, i: number, q: number, f: number) {
 }
 
 // Decide qué acción tomaría un bot en la situación actual de la partida.
-export function botDecide(g: GameState, i: number): BotAction {
+export function botDecide(g: GameState, i: number): Action {
 	const cfg = DIFFICULTY[g.diff];
 	const me = g.players[i];
 	const total = totalDice(g);

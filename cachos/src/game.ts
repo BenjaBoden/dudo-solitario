@@ -3,8 +3,8 @@
    Este archivo: estado de la partida, pantalla y eventos.
    ========================================================= */
 
-import type { GameState, Player } from "./types.js";
-import { MAX_DICE, FACE_NAMES, rollDie, matches, faceName, bidText, minQty, totalDice, alivePlayers, countAll, nextAlive, isValidBid } from "./rules.js";
+import type { Action, ActionError, GameState, Player, RoundEnd } from "./types.js";
+import { MAX_DICE, FACE_NAMES, matches, faceName, bidText, minQty, totalDice, alivePlayers, isValidBid, placeBid, startRound, callDudo, callCalzo } from "./rules.js";
 import { isDifficulty, botDecide } from "./ai.js";
 import { shuffle } from "./utils.js";
 
@@ -34,6 +34,40 @@ function game(): GameState {
 // Escapa HTML para insertar texto de forma segura (los nombres los escribe el usuario)
 const esc = (s: string) => s.replace(/[&<>"']/g, (c: string) => (({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }) as Record<string, string>)[c]);
 
+// Texto que ve el jugador para cada código de error de las reglas.
+// Record<ActionError, string> obliga a tener un texto para CADA código: si agregas uno nuevo en types.ts, TypeScript avisa aquí.
+const ERROR_TEXT: Record<ActionError, string> = {
+	"wrong-phase": "La ronda ya terminó.",
+	"not-your-turn": "No es tu turno.",
+	"no-bid": "Todavía nadie ha apostado.",
+	"invalid-bid": "Esa apuesta no es válida.",
+};
+
+// Texto de la burbuja de cada rival según su última jugada
+function lastText(a: Action | null): string {
+	if (!a) return "";
+	if (a.type === "bid") return bidText(a);
+	return a.type === "dudo" ? "¡Dudo!" : "¡Calzo!";
+}
+
+// Frase que resume cómo terminó la ronda, armada a partir de los datos de RoundEnd
+function roundText(g: GameState, r: RoundEnd): string {
+	const name = (i: number) => esc(g.players[i].name);
+	const what = `<b>${bidText(r.bid)}</b> y había <b>${r.actual}</b>`;
+	if (r.kind === "dudo") {
+		return `${name(r.caller)} dudó de ${what}. ${name(r.loser ?? r.caller)} pierde un dado.`;
+	}
+	const start = `${name(r.caller)} calzó ${what}. `;
+	if (r.loser !== null) return start + "Falló y pierde un dado.";
+	return start + (r.gainer !== null ? "¡Exacto! Recupera un dado." : "¡Exacto! (Ya tenía 5 dados.)");
+}
+
+// ¿Terminó la partida para este jugador? Gana alguien, o el humano (jugador 0) se queda sin dados.
+// Esto último es una decisión de la pantalla en el modo solo: las reglas permitirían que los bots siguieran.
+function isOver(g: GameState): boolean {
+	return g.winner !== null || g.players[0].count === 0;
+}
+
 /* ---------------- Flujo del juego ---------------- */
 
 // Inicia una nueva partida
@@ -42,7 +76,7 @@ function newGame() {
 	const name = $<HTMLInputElement>("#in-name").value.trim() || "Tú";
 	const nBots = Number($<HTMLSelectElement>("#in-bots").value);
 	const bots = shuffle(BOT_NAMES.slice()).slice(0, nBots);
-	const mk = (n: string, human: boolean): Player => ({ name: n, human, count: MAX_DICE, dice: [], last: "" });
+	const mk = (n: string, human: boolean): Player => ({ name: n, human, count: MAX_DICE, dice: [], last: null });
 	const diffValue = $<HTMLSelectElement>("#in-diff").value;
 
 	G = {
@@ -53,35 +87,19 @@ function newGame() {
 		history: [],
 		current: 0,
 		phase: "bidding",
-		result: null,
 		reveal: null,
 		nextStarter: 0,
-		over: null,
+		winner: null,
 	};
 	$("#log").innerHTML = "";
 	$("#setup").classList.add("hidden");
 	$("#game").classList.remove("hidden");
-	startRound(Math.floor(Math.random() * G.players.length));
+	beginRound(G, Math.floor(Math.random() * G.players.length));
 }
 
 // Inicia una nueva ronda, con el jugador starter como primer turno
-function startRound(starter: number) {
-	const g = game();
-
-	// Juego
-	g.round++;
-	g.bid = null;
-	g.history = [];
-	g.phase = "bidding";
-	g.result = null;
-	g.reveal = null;
-	for (const p of g.players) {
-		p.dice = Array.from({ length: p.count }, rollDie).sort((a, b) => a - b);
-		p.last = "";
-	}
-	g.current = g.players[starter].count > 0 ? starter : nextAlive(g, starter);
-
-	// Pantalla
+function beginRound(g: GameState, starter: number) {
+	startRound(g, starter);
 	log(`Ronda ${g.round} · ${totalDice(g)} dados en juego · empieza ${esc(g.players[g.current].name)}`, "round");
 	syncPicker();
 	render(true);
@@ -103,104 +121,69 @@ function botTurn() {
 	if (!G || G.phase !== "bidding") return;
 	const i = G.current;
 	const d = botDecide(G, i);
-	if (d.type === "bid") placeBid(i, d.q, d.f);
-	else if (d.type === "dudo") callDudo(i);
-	else callCalzo(i);
+	if (d.type === "bid") handleBid(i, d.q, d.f);
+	else if (d.type === "dudo") handleDudo(i);
+	else handleCalzo(i);
+}
+
+// Una acción fue rechazada por las reglas: si fue el humano, le explicamos por qué; si fue un bot, es un bug de la IA
+function showRejected(g: GameState, i: number, error: ActionError) {
+	if (g.players[i].human) $("#hint").textContent = ERROR_TEXT[error];
+	else console.warn(`El bot ${g.players[i].name} hizo una jugada rechazada: ${error}`);
 }
 
 // Ejecuta la apuesta del jugador i, si es válida
-function placeBid(i: number, q: number, f: number) {
+function handleBid(i: number, q: number, f: number) {
 	const g = game();
-	if (g.phase !== "bidding" || i !== g.current || !isValidBid(g, g.bid, q, f)) return;
-	g.bid = { q, f, by: i };
-	g.history.push({ ...g.bid });
-	const p = g.players[i];
-	p.last = bidText(g.bid);
-	log(`${esc(p.name)} apuesta <b>${bidText(g.bid)}</b>`);
-	g.current = nextAlive(g, i);
+	const res = placeBid(g, i, q, f); // las reglas validan y cambian el estado
+	if (!res.ok) return showRejected(g, i, res.error);
+
+	// Aceptada: la pantalla decide cómo mostrarlo
+	log(`${esc(g.players[i].name)} apuesta <b>${bidText({ q, f })}</b>`);
 	syncPicker();
 	render();
 	scheduleTurn();
 }
 
-// Ejecuta la acción de dudo del jugador i, si es válida
-function callDudo(i: number) {
+// El jugador i duda
+function handleDudo(i: number) {
 	const g = game();
-	if (g.phase !== "bidding" || i !== g.current || !g.bid) return;
-	const { q, f, by } = g.bid;
-	const actual = countAll(g, f);
-	const caller = g.players[i];
-	const bidder = g.players[by];
-	const loser = actual >= q ? i : by;
-	caller.last = "¡Dudo!";
-	log(`${esc(caller.name)} duda de ${esc(bidder.name)}`);
-
-	const msg = `${esc(caller.name)} dudó de <b>${q} ${faceName(f, q)}</b> y había <b>${actual}</b>. ` + `${esc(g.players[loser].name)} pierde un dado.`;
-	changeDice(loser, -1);
-	endRound(msg, loser, f, loser);
+	const res = callDudo(g, i);
+	if (!res.ok) return showRejected(g, i, res.error);
+	log(`${esc(g.players[i].name)} duda de ${esc(g.players[res.reveal.bid.by].name)}`);
+	showRoundEnd(g, res.reveal);
 }
 
-// Ejecuta la acción de calzo del jugador i, si es válida
-function callCalzo(i: number) {
+// El jugador i calza
+function handleCalzo(i: number) {
 	const g = game();
-	if (g.phase !== "bidding" || i !== g.current || !g.bid) return;
-	const { q, f } = g.bid;
-	const actual = countAll(g, f);
-	const caller = g.players[i];
-	caller.last = "¡Calzo!";
-	log(`${esc(caller.name)} calza`);
-
-	let msg = `${esc(caller.name)} calzó <b>${q} ${faceName(f, q)}</b> y había <b>${actual}</b>. `;
-	if (actual === q) {
-		if (caller.count < MAX_DICE) {
-			changeDice(i, +1);
-			msg += `¡Exacto! Recupera un dado.`;
-		} else {
-			msg += `¡Exacto! (Ya tenía 5 dados.)`;
-		}
-		endRound(msg, i, f, null, i);
-	} else {
-		changeDice(i, -1);
-		msg += `Falló y pierde un dado.`;
-		endRound(msg, i, f, i);
-	}
+	const res = callCalzo(g, i);
+	if (!res.ok) return showRejected(g, i, res.error);
+	log(`${esc(g.players[i].name)} calza`);
+	showRoundEnd(g, res.reveal);
 }
 
-// Cambia la cantidad de dados del jugador i, y registra si queda eliminado
-function changeDice(i: number, delta: number) {
-	const g = game();
-	const p = g.players[i];
-	p.count = Math.max(0, Math.min(MAX_DICE, p.count + delta));
-	if (p.count === 0) log(`${esc(p.name)} queda eliminado`, "out");
-}
-
-// Termina la ronda, mostrando el resultado y preparando la siguiente
-function endRound(msg: string, nextStarter: number, face: number, loser: number | null, winner: number | null = null) {
-	const g = game();
+// Muestra el final de una ronda: historial, eliminados y la mesa con los dados revelados
+function showRoundEnd(g: GameState, r: RoundEnd) {
 	clearTimeout(botTimer);
-	g.phase = "reveal";
-	g.result = msg;
-	g.reveal = { face, loser, winner };
-	g.nextStarter = nextStarter;
-	log(msg, "result");
-
-	const human = g.players[0];
-	if (human.count === 0) g.over = "lose";
-	else if (alivePlayers(g).length === 1) g.over = "win";
+	log(roundText(g, r), "result");
+	if (r.loser !== null && g.players[r.loser].count === 0) {
+		log(`${esc(g.players[r.loser].name)} queda eliminado`, "out");
+	}
 	render();
 }
 
 // Inicia la siguiente ronda, o muestra el resultado final si la partida terminó
 function nextRound() {
 	const g = game();
-	if (g.over) return showGameOver();
-	startRound(g.nextStarter);
+	if (isOver(g)) return showGameOver();
+	beginRound(g, g.nextStarter);
 }
 
 // Muestra el diálogo de fin de partida, con el resultado y estadísticas
 function showGameOver() {
 	const g = game();
-	const won = g.over === "win";
+	const won = g.winner === 0;
 	const remaining = alivePlayers(g).length;
 	$("#over-title").textContent = won ? "🏆 ¡Ganaste!" : "💀 Te quedaste sin dados";
 	$("#over-text").textContent = won ? `Venciste a todos tus rivales en ${g.round} rondas.` : `Quedaste eliminado en la ronda ${g.round}. Aún quedaban ${remaining} jugadores en pie.`;
@@ -221,7 +204,7 @@ function dieHTML(v: number, cls = "") {
 function revealClass(d: number) {
 	const g = game();
 	if (!g.reveal) return "";
-	return matches(d, g.reveal.face) ? "match" : "dim";
+	return matches(d, g.reveal.bid.f) ? "match" : "dim";
 }
 
 // Agrega un mensaje al log, con HTML opcional y clase CSS opcional
@@ -249,6 +232,9 @@ function render(rolled = false) {
 	const g = game();
 	const reveal = g.phase === "reveal";
 	const rollCls = rolled ? "roll" : "";
+	const r = g.reveal;
+	// Quien calzó exacto se marca en verde (aunque ya tuviera 5 dados y no recuperara ninguno)
+	const exactCaller = r && r.kind === "calzo" && r.actual === r.bid.q ? r.caller : null;
 
 	// Rivales
 	$("#opponents").innerHTML = g.players
@@ -256,9 +242,9 @@ function render(rolled = false) {
 			if (p.human) return "";
 			const cls = [
 				g.phase === "bidding" && i === g.current ? "active" : "",
-				p.count === 0 && g.reveal?.loser !== i ? "out" : "",
-				g.reveal?.loser === i ? "loser" : "",
-				g.reveal?.winner === i ? "winner" : "",
+				p.count === 0 && r?.loser !== i ? "out" : "",
+				r?.loser === i ? "loser" : "",
+				exactCaller === i ? "winner" : "",
 			].join(" ");
 			let dice = "";
 			if (reveal) dice = p.dice.map((d) => dieHTML(d, `sm ${revealClass(d)}`)).join("");
@@ -267,7 +253,7 @@ function render(rolled = false) {
 			return `<div class="opp ${cls}">
         <div class="opp-head"><span>${esc(p.name)}</span><span class="muted">${countTxt}</span></div>
         <div class="dice-row">${dice}</div>
-        <div class="bubble">${esc(p.last)}</div>
+        <div class="bubble">${lastText(p.last)}</div>
       </div>`;
 		})
 		.join("");
@@ -284,11 +270,11 @@ function render(rolled = false) {
 
 	// Estado
 	const cur = g.players[g.current];
-	$("#status").innerHTML = reveal ? (g.result ?? "") : cur.human ? "<b>Tu turno.</b> Sube la apuesta, duda o calza." : `${esc(cur.name)} está pensando…`;
+	$("#status").innerHTML = r ? roundText(g, r) : cur.human ? "<b>Tu turno.</b> Sube la apuesta, duda o calza." : `${esc(cur.name)} está pensando…`;
 
 	const next = $<HTMLButtonElement>("#btn-next");
 	next.classList.toggle("hidden", !reveal);
-	next.textContent = g.over ? "Ver resultado" : "Siguiente ronda";
+	next.textContent = isOver(g) ? "Ver resultado" : "Siguiente ronda";
 
 	// Jugador humano
 	const me = g.players[0];
@@ -367,6 +353,6 @@ $("#q-plus").addEventListener("click", () => {
 	renderControls(true);
 });
 
-$("#btn-bid").addEventListener("click", () => humanTurn() && placeBid(0, ui.q, ui.f));
-$("#btn-dudo").addEventListener("click", () => humanTurn() && callDudo(0));
-$("#btn-calzo").addEventListener("click", () => humanTurn() && callCalzo(0));
+$("#btn-bid").addEventListener("click", () => humanTurn() && handleBid(0, ui.q, ui.f));
+$("#btn-dudo").addEventListener("click", () => humanTurn() && handleDudo(0));
+$("#btn-calzo").addEventListener("click", () => humanTurn() && handleCalzo(0));

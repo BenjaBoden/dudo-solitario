@@ -1,6 +1,6 @@
 // Reglas del Dudo.
 
-import type { Bid, GameState } from "./types.js";
+import type { ActionResult, Bid, GameState, RoundEnd } from "./types.js";
 
 // Una apuesta sin importar quién la hizo: solo cantidad y pinta
 export type BidValue = Pick<Bid, "q" | "f">;
@@ -66,3 +66,93 @@ export function nextAlive(g: GameState, i: number) {
 
 // ¿La apuesta (q, f) es válida después de la apuesta anterior prev?
 export const isValidBid = (g: GameState, prev: BidValue | null, q: number, f: number) => Number.isInteger(q) && q >= minQty(prev, f) && q <= totalDice(g);
+
+/* ---------------- Acciones ---------------- */
+// Cambian el estado de la partida y devuelven un ActionResult.
+// No muestran nada: eso lo decide quien las llama (la pantalla, o en el futuro el servidor).
+
+// El jugador i apuesta q dados de la pinta f
+export function placeBid(g: GameState, i: number, q: number, f: number): ActionResult {
+	if (g.phase !== "bidding") return { ok: false, error: "wrong-phase" };
+	if (i !== g.current) return { ok: false, error: "not-your-turn" };
+	if (!isValidBid(g, g.bid, q, f)) return { ok: false, error: "invalid-bid" };
+
+	g.bid = { q, f, by: i };
+	g.history.push({ ...g.bid });
+	g.players[i].last = { type: "bid", q, f };
+	g.current = nextAlive(g, i);
+	return { ok: true };
+}
+
+// Empieza una ronda nueva: todos lanzan sus dados y juega primero starter (o el siguiente vivo)
+export function startRound(g: GameState, starter: number) {
+	g.round++;
+	g.bid = null;
+	g.history = [];
+	g.phase = "bidding";
+	g.reveal = null;
+	for (const p of g.players) {
+		p.dice = Array.from({ length: p.count }, rollDie).sort((a, b) => a - b);
+		p.last = null;
+	}
+	g.current = g.players[starter].count > 0 ? starter : nextAlive(g, starter);
+}
+
+// El jugador i duda de la apuesta actual.
+// Si la apuesta era cierta (había al menos esa cantidad), pierde un dado quien dudó; si no, quien apostó.
+export function callDudo(g: GameState, i: number): ActionResult<{ reveal: RoundEnd }> {
+	if (g.phase !== "bidding") return { ok: false, error: "wrong-phase" };
+	if (i !== g.current) return { ok: false, error: "not-your-turn" };
+	if (!g.bid) return { ok: false, error: "no-bid" };
+
+	const bid = g.bid;
+	const actual = countAll(g, bid.f);
+	const loser = actual >= bid.q ? i : bid.by;
+	g.players[i].last = { type: "dudo" };
+	changeDice(g, loser, -1);
+
+	const reveal: RoundEnd = { kind: "dudo", caller: i, bid, actual, loser, gainer: null };
+	endRound(g, reveal, loser); // quien pierde un dado abre la próxima ronda
+	return { ok: true, reveal };
+}
+
+// El jugador i calza: apuesta a que la cantidad es exacta.
+// Si acierta, recupera un dado (máximo MAX_DICE); si falla, pierde uno.
+export function callCalzo(g: GameState, i: number): ActionResult<{ reveal: RoundEnd }> {
+	if (g.phase !== "bidding") return { ok: false, error: "wrong-phase" };
+	if (i !== g.current) return { ok: false, error: "not-your-turn" };
+	if (!g.bid) return { ok: false, error: "no-bid" };
+
+	const bid = g.bid;
+	const actual = countAll(g, bid.f);
+	g.players[i].last = { type: "calzo" };
+
+	let reveal: RoundEnd;
+	if (actual === bid.q) {
+		const gained = g.players[i].count < MAX_DICE;
+		if (gained) changeDice(g, i, +1);
+		reveal = { kind: "calzo", caller: i, bid, actual, loser: null, gainer: gained ? i : null };
+	} else {
+		changeDice(g, i, -1);
+		reveal = { kind: "calzo", caller: i, bid, actual, loser: i, gainer: null };
+	}
+	endRound(g, reveal, i); // quien calzó abre la próxima ronda
+	return { ok: true, reveal };
+}
+
+/* ---------------- Funciones internas (sin export: solo las usan las acciones de arriba) ---------------- */
+
+// Suma o resta dados al jugador i, sin salir del rango 0..MAX_DICE
+function changeDice(g: GameState, i: number, delta: number) {
+	const p = g.players[i];
+	p.count = Math.max(0, Math.min(MAX_DICE, p.count + delta));
+}
+
+// Cierra la ronda: guarda cómo terminó, quién abre la próxima y si alguien ganó la partida
+function endRound(g: GameState, reveal: RoundEnd, nextStarter: number) {
+	g.phase = "reveal";
+	g.reveal = reveal;
+	g.nextStarter = nextStarter;
+	const alive = alivePlayers(g);
+	g.winner = alive.length === 1 ? g.players.indexOf(alive[0]) : null;
+}
